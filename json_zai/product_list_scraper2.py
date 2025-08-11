@@ -1,0 +1,252 @@
+
+import pandas as pd
+import requests
+import time
+import random
+import re
+import urllib.parse as urlparse
+from google_sheets_integration import upload_to_google_sheets, read_sheet_as_df
+
+USER_AGENTS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
+]
+
+PROXIES = []
+
+def get_random_user_agent():
+    return random.choice(USER_AGENTS)
+
+def get_random_proxy():
+    if PROXIES:
+        proxy = random.choice(PROXIES)
+        return {"http": proxy, "https": proxy}
+    return None
+
+def create_product_slug(product_name):
+    slug = (product_name or "").lower()
+    slug = re.sub(r"\s+", "-", slug)
+    slug = re.sub(r"[^a-z0-9-]", "", slug)
+    slug = slug.strip("-")
+    return slug
+
+def extract_v1_from_category_link(link: str) -> str | None:
+    """Extract v1 from a Category Link like .../woman-dresses-l1066.html?v1=2420896"""
+    try:
+        q = urlparse.urlsplit(str(link)).query
+        params = dict(urlparse.parse_qsl(q))
+        return params.get("v1")
+    except Exception:
+        return None
+
+def fetch_products_for_category(category_id, retries=5, delay_between_retries=10):
+    category_product_url = f"https://www.zara.cn/cn/en/category/{category_id}/products?ajax=true"
+    for attempt in range(retries):
+        user_agent = get_random_user_agent()
+        proxy = get_random_proxy()
+        headers = {
+            "User-Agent": user_agent,
+            "Accept": "application/json, text/plain, */*",
+            "Referer": "https://www.zara.cn/",
+        }
+        try:
+            response = requests.get(category_product_url, headers=headers, proxies=proxy, timeout=20)
+            response.raise_for_status()
+            data = response.json()
+            # Debug: show productGroups count if present
+            pg = data.get("productGroups", [])
+            print(f"    · productGroups: {len(pg)} (category_id={category_id})")
+            return data
+        except Exception as e:
+            print(f"Алдаа гарлаа (attempt {attempt + 1}/{retries}): {e}")
+            if attempt < retries - 1:
+                sleep_s = delay_between_retries * (attempt + 1)
+                time.sleep(sleep_s)
+    return None
+
+def process_and_save_products(json_data, source_category_id, source_category_name):
+    BASE_URL = "https://www.zara.cn/cn/en/"
+    products_data = []
+    if not isinstance(json_data, dict):
+        return pd.DataFrame(products_data)
+
+    for group in json_data.get("productGroups", []):
+        for element in group.get("elements", []):
+            for product in element.get("commercialComponents", []):
+                product_id = product.get("id", "")
+                name = product.get("name", "")
+                description = product.get("description", "")
+
+                current_price_raw = product.get("price")
+                old_price_raw = product.get("oldPrice")
+                current_price = f"{current_price_raw / 100:.2f}" if isinstance(current_price_raw, (int, float)) else ""
+                old_price = f"{old_price_raw / 100:.2f}" if isinstance(old_price_raw, (int, float)) else ""
+
+                xmedia_info = product.get("xmedia", [])
+                image_url = ""
+                if xmedia_info and isinstance(xmedia_info, list) and isinstance(xmedia_info[0], dict):
+                    sources = xmedia_info[0].get("sources", [])
+                    if sources and isinstance(sources, list) and isinstance(sources[0], dict):
+                        image_url = sources[0].get("url", "")
+
+                product_slug = create_product_slug(name)
+                seo_product_id = (product.get("seo") or {}).get("seoProductId", "")
+                product_url = f"{BASE_URL}{product_slug}-p{seo_product_id}.html"
+
+                detail_info = product.get("detail", {}) or {}
+                colors = detail_info.get("colors", []) or []
+
+                if not colors:
+                    products_data.append({
+                        "Product ID": product_id,
+                        "Product Name": name,
+                        "Product URL": product_url,
+                        "Description": description,
+                        "Current Price (MNT)": current_price,  # NOTE: actually CNY; kept for compatibility
+                        "Old Price (MNT)": old_price,          # NOTE: actually CNY
+                        "Image URL": image_url,
+                        "Source Category ID": source_category_id,
+                        "Source Category Name": source_category_name,
+                        "Color ID": "",
+                        "Color Name": "",
+                        "SKU Code": "",
+                        "selected": False,
+                    })
+                else:
+                    display_ref = detail_info.get("displayReference", "")
+                    for color in colors:
+                        color_id = color.get("id", "")
+                        color_name = color.get("name", "")
+                        sku_code = f"{display_ref}/{str(color_id)[-3:]}" if color_id else ""
+                        products_data.append({
+                            "Product ID": product_id,
+                            "Product Name": name,
+                            "Product URL": product_url,
+                            "Description": description,
+                            "Current Price (MNT)": current_price,  # NOTE: actually CNY
+                            "Old Price (MNT)": old_price,          # NOTE: actually CNY
+                            "Image URL": image_url,
+                            "Source Category ID": source_category_id,
+                            "Source Category Name": source_category_name,
+                            "Color ID": color_id,
+                            "Color Name": color_name,
+                            "SKU Code": sku_code,
+                            "selected": False,
+                        })
+    return pd.DataFrame(products_data)
+
+def expand_to_descendant_categories(categories_df: pd.DataFrame, selected_df: pd.DataFrame) -> pd.DataFrame:
+    """Given selected categories, include all descendants (by Full Path prefix)."""
+    if "Full Path" not in categories_df.columns:
+        return selected_df
+    out_rows = []
+    for _, row in selected_df.iterrows():
+        sel_path = str(row.get("Full Path") or "").strip()
+        if not sel_path:
+            out_rows.append(row)
+            continue
+        mask = categories_df["Full Path"].astype(str).str.startswith(sel_path)
+        out_rows.append(categories_df[mask])
+    if not out_rows:
+        return selected_df
+    return pd.concat(out_rows, ignore_index=True).drop_duplicates(subset=["Category ID"], keep="first")
+
+def build_selection(categories_df: pd.DataFrame) -> list[dict]:
+    """Build a list of {id,name,seo_id,full_path} for selected categories + descendants."""
+    # 1) normalize column names/spaces
+    categories_df = categories_df.copy()
+    categories_df.columns = categories_df.columns.str.strip()
+
+    # 2) flexible boolean for selected
+    sel_col = next((c for c in categories_df.columns if c.strip().lower() == "selected"), None)
+    if sel_col is None:
+        raise ValueError("Sheet-д 'selected' багана байхгүй байна.")
+
+    selected_mask = (
+        categories_df[sel_col]
+        .astype(str)
+        .str.strip()
+        .str.lower()
+        .isin(["true", "1", "yes", "y"])
+    )
+    selected_df = categories_df[selected_mask].copy()
+
+    # 3) Fill missing Category ID from Category Link (?v1=...)
+    if ("Category ID" not in selected_df.columns) or (selected_df["Category ID"].isna().all()):
+        if "Category Link" in selected_df.columns:
+            selected_df["Category ID"] = selected_df["Category Link"].apply(extract_v1_from_category_link)
+        else:
+            raise ValueError("Category ID эсвэл Category Link баганаас аль нэг нь заавал хэрэгтэй.")
+
+    # 4) Auto-include descendants
+    selected_plus_desc = expand_to_descendant_categories(categories_df, selected_df)
+
+    # 5) Prepare records
+    records = []
+    for _, r in selected_plus_desc.iterrows():
+        cid = str(r.get("Category ID", "")).strip()
+        if not cid:
+            continue
+        records.append({
+            "id": cid,
+            "name": (r.get("Category Name") or ""),
+            "seo_id": str((r.get("SEO ID") or "")).strip(),
+            "full_path": (r.get("Full Path") or ""),
+        })
+    # Deduplicate by id
+    seen = set()
+    uniq = []
+    for rec in records:
+        if rec["id"] in seen:
+            continue
+        seen.add(rec["id"])
+        uniq.append(rec)
+    return uniq
+
+def scrape_product_lists(selected_categories: list[dict]):
+    all_products = pd.DataFrame()
+    for rec in selected_categories:
+        category_id = rec["id"]
+        category_name = rec["name"]
+        seo_id = rec.get("seo_id")
+
+        print(f"Боловсруулж байна: {category_name} (ID: {category_id})")
+        product_json_data = fetch_products_for_category(category_id)
+
+        products_df = pd.DataFrame()
+        if product_json_data:
+            products_df = process_and_save_products(product_json_data, category_id, category_name)
+
+        # Fallback: if 0 rows, try SEO ID (some pages map better by seo id)
+        if products_df.empty and seo_id and seo_id != category_id:
+            print(f"  - 0 бүтээгдэхүүн. SEO ID-р дахин оролдож байна: {seo_id}")
+            product_json_data2 = fetch_products_for_category(seo_id)
+            if product_json_data2:
+                products_df = process_and_save_products(product_json_data2, seo_id, f"{category_name} (SEO)")
+
+        if not products_df.empty:
+            all_products = pd.concat([all_products, products_df], ignore_index=True)
+            print(f"  - {len(products_df)} бүтээгдэхүүн нэмэгдлээ")
+        else:
+            print(f"  - Алдаа/хоосон: {category_name}")
+
+        time.sleep(random.uniform(2, 5))
+
+    upload_to_google_sheets(all_products, "product_list")
+    return all_products
+
+if __name__ == "__main__":
+    # Google Sheets-ээс category sheet-г уншина
+    categories_df = read_sheet_as_df("category")
+
+    selected_records = build_selection(categories_df)
+    print(f"Сонгогдсон категори (өргөтгөсөн): {len(selected_records)}")
+    for rec in selected_records[:5]:
+        print(" -", rec["id"], rec["name"])
+
+    if not selected_records:
+        print("Сонгосон категори алга! Sheets дээр selected==True болгон тохируулна уу.")
+    else:
+        products = scrape_product_lists(selected_records)
+        if not products.empty:
+            print(f"Нийт {len(products)} бүтээгдэхүүн амжилттай татагдлаа")
